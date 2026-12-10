@@ -55,9 +55,9 @@ async function complete(ctx: Ctx, cfg: SummarizeConfig, prompt: string, signal: 
 export default function (pi: ExtensionAPI) {
 	const expandedByRun = new Map<string, boolean>();
 	const lastGlobalByRun = new Map<string, boolean>();
-	registerRenderers(pi, () => cfg.activity, expandedByRun, lastGlobalByRun);
+	let cfg = resolveConfig(loadSettings(), process.env);
+	registerRenderers(pi, () => cfg, expandedByRun, lastGlobalByRun);
 	let live: Ctx | undefined; // latest context; the one captured at session_start can go stale
-	let cfg: SummarizeConfig = resolveConfig({}, {});
 	let tracker: ActivityTracker | undefined;
 	let titling = false;
 	let runStartedAt: number | undefined;
@@ -211,21 +211,25 @@ type Data = {
 	items?: RunItem[];
 };
 
-/**
- * Collapsed (default): tool rows and per-step activity entries render nothing; each finished run renders one
- * clickable `▸ Worked Xs · N steps` line that expands just that run's steps on left-click.
- * Expanded (Ctrl+O): tool rows render normally and all run summaries expand (clearing per-run click overrides).
- */
 function registerRenderers(
 	pi: ExtensionAPI,
-	enabled: () => boolean,
+	config: () => SummarizeConfig,
 	expandedByRun: Map<string, boolean>,
 	lastGlobalByRun: Map<string, boolean>,
 ) {
 	pi.registerEntryRenderer<Data>("pi-summarize", (entry, { expanded }, theme) => {
 		const d = entry.data;
 		// undefined, not an empty component: pi adds a spacer line before every component it is given.
-		if (!enabled() || d?.kind !== "run") return undefined;
+		const { activity, tuiBreadcrumbs } = config();
+		if (!activity || !d) return undefined;
+		if (d.kind === "activity" && tuiBreadcrumbs) {
+			if (d.continues) {
+				const tools = [...new Set(d.tools?.map((tool) => tool.split("(", 1)[0]))].join(", ");
+				return tools ? new Text(theme.fg("dim", `  ↳ Ran ${tools}`), 0, 0) : undefined;
+			}
+			return d.text ? new Text(`${theme.fg("accent", "◆")} ${theme.fg("muted", d.text)}`, 1, 0) : undefined;
+		}
+		if (d.kind !== "run") return undefined;
 		const id = entry.id || String(d.at ?? "");
 		const prevGlobal = lastGlobalByRun.get(id);
 		if (prevGlobal !== undefined && prevGlobal !== expanded) expandedByRun.delete(id);
@@ -259,7 +263,7 @@ function registerRenderers(
 
 	pi.registerToolRenderer((toolName, next): Renderers | undefined => {
 		const inner = next();
-		if (!enabled()) return inner;
+		if (!config().activity) return inner;
 		// renderShell "self" lets an empty render collapse the row to zero lines; when expanded we draw the shell ourselves.
 		type Theme = Parameters<NonNullable<Renderers["renderCall"]>>[1];
 		const shell = (child: unknown, theme: Theme, ctx: { isPartial: boolean; isError: boolean }) => {

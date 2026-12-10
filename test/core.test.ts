@@ -28,19 +28,20 @@ function harness(complete: (p: string, s: AbortSignal) => Promise<string>, extra
 
 describe("resolveConfig", () => {
 	it("defaults: session model, thinking off, both features on", () => {
-		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, title: true });
+		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, tuiBreadcrumbs: false, title: true });
 	});
 
 	it("reads settings.json key and lets env override it", () => {
-		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", title: false } };
+		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", tuiBreadcrumbs: true, title: false } };
 		assert.deepEqual(resolveConfig(settings, {}), {
 			model: "anthropic/claude-haiku-5-5",
 			thinking: "low",
 			activity: true,
+			tuiBreadcrumbs: true,
 			title: false,
 		});
-		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false" };
-		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, title: true });
+		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false", PI_SUMMARIZE_TUI_BREADCRUMBS: "0" };
+		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, tuiBreadcrumbs: false, title: true });
 	});
 
 	it("ignores an invalid thinking level", () => {

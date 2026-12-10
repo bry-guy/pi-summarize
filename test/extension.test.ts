@@ -12,6 +12,7 @@ writeFileSync(
 );
 process.env.PI_CODING_AGENT_DIR = settingsDir;
 delete process.env.PI_SUMMARIZE_MODEL;
+delete process.env.PI_SUMMARIZE_TUI_BREADCRUMBS;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -145,6 +146,34 @@ describe("extension wiring", () => {
 		assert.deepEqual(names, ["Fix Sync Adapter"]);
 		const title = appended.find((e) => e.data.kind === "title");
 		assert.equal(title?.data.auto, true);
+	});
+
+	it("shows completed terminal steps before the Worked rollup when enabled", async (t) => {
+		process.env.PI_SUMMARIZE_TUI_BREADCRUMBS = "1";
+		t.after(() => { delete process.env.PI_SUMMARIZE_TUI_BREADCRUMBS; });
+		reset();
+		await handlers.session_start({ reason: "startup" }, ctx);
+		await handlers.before_agent_start({ prompt: "fix sync" }, ctx);
+		const plainTheme = { fg: (_color: string, text: string) => text };
+		const render = (entry: (typeof appended)[number]) =>
+			entryRenderer?.(entry, { expanded: false }, plainTheme)?.render(120).join("\n") ?? "";
+
+		await handlers.turn_start({ turnIndex: 0 }, ctx);
+		await handlers.tool_execution_start({ toolCallId: "t1", toolName: "read", args: { path: "src/sync.ts" } }, ctx);
+		await handlers.turn_end({}, ctx);
+		assert.deepEqual(appended.map((entry) => entry.data.kind), ["activity"]);
+		assert.match(render(appended[0]), /◆ Checking the sync adapter/);
+
+		await handlers.turn_start({ turnIndex: 1 }, ctx);
+		await handlers.tool_execution_start({ toolCallId: "t2", toolName: "bash", args: { command: "npm test" } }, ctx);
+		await handlers.turn_end({}, ctx);
+		assert.equal(appended[1].data.continues, true);
+		assert.match(render(appended[1]), /↳ Ran bash/);
+		assert.doesNotMatch(render(appended[1]), /npm test|Checking the sync adapter/);
+
+		await handlers.agent_end({ messages: [] }, ctx);
+		assert.deepEqual(appended.map((entry) => entry.data.kind), ["activity", "activity", "run"]);
+		assert.match(render(appended[2]), /▸ Worked.*2 steps/);
 	});
 
 	it("never renames a session the user already named", async () => {

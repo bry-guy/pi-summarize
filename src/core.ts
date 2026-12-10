@@ -9,6 +9,7 @@ export interface SummarizeConfig {
 	model?: string;
 	thinking: ThinkingLevel;
 	activity: boolean;
+	tuiBreadcrumbs: boolean;
 	title: boolean;
 }
 
@@ -27,6 +28,7 @@ export function resolveConfig(settings: unknown, env: Record<string, string | un
 		model: model?.trim() || undefined,
 		thinking,
 		activity: flag(env.PI_SUMMARIZE_ACTIVITY ?? own.activity, true),
+		tuiBreadcrumbs: flag(env.PI_SUMMARIZE_TUI_BREADCRUMBS ?? own.tuiBreadcrumbs, false),
 		title: flag(env.PI_SUMMARIZE_TITLE ?? own.title, true),
 	};
 }
