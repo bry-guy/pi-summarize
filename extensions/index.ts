@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Container, MouseRegion, Text } from "@earendil-works/pi-tui";
-import { ActivityTracker, autoTitle, formatRunLabel, resolveConfig, type ActivityRecord, type SummarizeConfig } from "../src/core.ts";
+import { ActivityTracker, autoTitle, formatRunLabel, isGenericFallback, resolveConfig, type ActivityRecord, type SummarizeConfig } from "../src/core.ts";
 
 type Ctx = ExtensionContext;
 type Context = Parameters<Ctx["modelRegistry"]["streamSimple"]>[1];
@@ -74,6 +74,7 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setHiddenThinkingLabel(cfg.activity ? "" : undefined);
 		tracker?.stop();
 		tracker = new ActivityTracker({
+			describeEveryStep: ctx.mode === "tui" && cfg.tuiBreadcrumbs,
 			complete: (prompt, signal) => complete(live!, cfg, prompt, signal, 60),
 			show: (text) => {
 				live?.ui.setWorkingMessage(text);
@@ -211,6 +212,10 @@ type Data = {
 	items?: RunItem[];
 };
 
+function stepDescription({ text, continues, source }: Pick<Data, "text" | "continues" | "source">, descriptive: boolean) {
+	return !text || continues || (descriptive && source === "fallback" && isGenericFallback(text)) ? undefined : text;
+}
+
 function registerRenderers(
 	pi: ExtensionAPI,
 	config: () => SummarizeConfig,
@@ -223,11 +228,8 @@ function registerRenderers(
 		const { activity, tuiBreadcrumbs } = config();
 		if (!activity || !d) return undefined;
 		if (d.kind === "activity" && tuiBreadcrumbs) {
-			if (d.continues) {
-				const tools = [...new Set(d.tools?.map((tool) => tool.split("(", 1)[0]))].join(", ");
-				return tools ? new Text(theme.fg("dim", `  ↳ Ran ${tools}`), 0, 0) : undefined;
-			}
-			return d.text ? new Text(`${theme.fg("accent", "◆")} ${theme.fg("muted", d.text)}`, 1, 0) : undefined;
+			const text = stepDescription(d, true);
+			return text ? new Text(`${theme.fg("accent", "◆")} ${theme.fg("muted", text)}`, 1, 0) : undefined;
 		}
 		if (d.kind !== "run") return undefined;
 		const id = entry.id || String(d.at ?? "");
@@ -243,10 +245,8 @@ function registerRenderers(
 			box.addChild(new Text(`${theme.fg("accent", open ? "▾" : "▸")} ${theme.fg("muted", label)}`, 0, 0));
 			if (open) {
 				for (const item of d.items ?? []) {
-					const line = item.continues
-						? theme.fg("dim", "  ↳ same goal")
-						: `  ${theme.fg("accent", "◆")} ${theme.fg("muted", item.text)}`;
-					box.addChild(new Text(line, 0, 0));
+					const text = stepDescription(item, tuiBreadcrumbs);
+					if (text) box.addChild(new Text(`  ${theme.fg("accent", "◆")} ${theme.fg("muted", text)}`, 0, 0));
 					for (const t of item.tools ?? []) box.addChild(new Text(theme.fg("dim", `    ${t}`), 0, 0));
 				}
 			}
