@@ -12,7 +12,7 @@ function deferred() {
 	return { calls, complete };
 }
 
-function harness(complete: (p: string, s: AbortSignal) => Promise<string>, extra: { debounceMs?: number; stepWaitMs?: number; firstDebounceMs?: number } = {}) {
+function harness(complete: (p: string, s: AbortSignal) => Promise<string>, extra: { debounceMs?: number; stepWaitMs?: number; firstDebounceMs?: number; describeEveryStep?: boolean } = {}) {
 	const shown: (string | undefined)[] = [];
 	const records: { text: string; source: string; toolCallIds: string[] }[] = [];
 	const merged: { text: string; toolCallIds: string[] }[] = [];
@@ -28,19 +28,20 @@ function harness(complete: (p: string, s: AbortSignal) => Promise<string>, extra
 
 describe("resolveConfig", () => {
 	it("defaults: session model, thinking off, both features on", () => {
-		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, title: true });
+		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, tuiBreadcrumbs: false, title: true });
 	});
 
 	it("reads settings.json key and lets env override it", () => {
-		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", title: false } };
+		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", tuiBreadcrumbs: true, title: false } };
 		assert.deepEqual(resolveConfig(settings, {}), {
 			model: "anthropic/claude-haiku-5-5",
 			thinking: "low",
 			activity: true,
+			tuiBreadcrumbs: true,
 			title: false,
 		});
-		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false" };
-		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, title: true });
+		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false", PI_SUMMARIZE_TUI_BREADCRUMBS: "0" };
+		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, tuiBreadcrumbs: false, title: true });
 	});
 
 	it("ignores an invalid thinking level", () => {
@@ -181,6 +182,32 @@ describe("ActivityTracker", () => {
 		assert.deepEqual(merged.map((r) => [r.text, r.toolCallIds]), [["Profiling the remaining latency", ["t2"]]], "the merged step names its breadcrumb and tools");
 	});
 
+	it("describes consecutive terminal steps even if the model repeats or replies SAME", async () => {
+		const d = deferred();
+		const { tracker, records, merged } = harness(d.complete, { describeEveryStep: true });
+		tracker.turnStart(0);
+		tracker.toolStart("t1", "read", { path: "first.ts" });
+		d.calls[0].resolve("Tracing where the config is loaded");
+		await tracker.turnEnd();
+		tracker.turnStart(1);
+		tracker.toolStart("t2", "read", { path: "second.ts" });
+		assert.match(d.calls[1].prompt, /Never reply SAME/);
+		assert.match(d.calls[1].prompt, /second\.ts/);
+		assert.doesNotMatch(d.calls[1].prompt, /first\.ts/);
+		d.calls[1].resolve("Tracing where the config is loaded");
+		await tracker.turnEnd();
+		tracker.turnStart(2);
+		tracker.toolStart("t3", "read", { path: "third.ts" });
+		d.calls[2].resolve("SAME");
+		await tracker.turnEnd();
+		assert.deepEqual(records.map((r) => [r.text, r.source]), [
+			["Tracing where the config is loaded", "model"],
+			["Reading second.ts…", "fallback"],
+			["Reading third.ts…", "fallback"],
+		]);
+		assert.deepEqual(merged, []);
+	});
+
 	it("keeps the live summary visible across turns instead of flashing Working", async () => {
 		const d = deferred();
 		const { tracker, shown } = harness(d.complete, { stepWaitMs: 50 });
@@ -235,6 +262,24 @@ describe("ActivityTracker", () => {
 		await tracker.turnEnd();
 		assert.equal(records.length, 1);
 		assert.ok(!JSON.stringify(records[0]).includes("private reasoning"));
+	});
+
+	it("keeps the in-flight summary when a tool finishes before the debounce", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const d = deferred();
+		const { tracker, records } = harness(d.complete);
+		tracker.turnStart(0);
+		tracker.toolStart("t1", "read", { path: "timeout.ts" });
+		tracker.toolEnd("t1");
+		const ending = tracker.turnEnd();
+		t.mock.timers.tick(2200);
+		assert.equal(d.calls.length, 1);
+		assert.equal(d.calls[0].signal.aborted, false);
+		d.calls[0].resolve("Checking the timeout default to explain the failing test");
+		await ending;
+		assert.deepEqual(records.map(({ text, source }) => [text, source]), [
+			["Checking the timeout default to explain the failing test", "model"],
+		]);
 	});
 
 	it("turnEnd does not wait forever for a slow live line", async () => {

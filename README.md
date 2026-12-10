@@ -4,7 +4,7 @@ A [pi](https://github.com/earendil-works/pi) extension package with two features
 
 1. **Live activity line.** While the agent works, the working indicator shows one short, specific present-progressive line (≤ 12 words) describing the goal rather than the command, e.g. `Checking why the sync test fails`. Tool calls summarize immediately; text and thinking summarize at most every ~2 s. Subagents run their own copy of the extension and narrate themselves; the parent shows only what a tool reports as its own progress. While a tool runs, the line shows elapsed time every 5 s (display only, not recorded), so long waits visibly move. Only pi-projects' `role_agent` (which reports what the role run is doing) replaces the line with the last line of its own progress (`onUpdate` partial results) plus the elapsed time, until it ends; other tools' progress (bash's raw log, subagents' tool counts) leaves the line alone. Calls are cancelled when superseded or when the run ends, and failures or timeouts (10 s) fall back to a deterministic line such as `Reading files.js…` or `Working…`.
 
-   In the transcript, tool rows and collapsed `"Thinking..."` stubs are hidden (`setHiddenThinkingLabel("")`; Ctrl+T still toggles full thinking blocks). While running, the live line starts as `"Working..."` and keeps each summarized step visible until a newer summary replaces it. Each step (one model turn that runs tools) still records a `kind: "activity"` breadcrumb at `turn_end` for non-TUI hosts, and at `agent_end` the TUI renders one compact clickable `▸ Worked Xs · N steps` line for the run. Clicking it toggles just that run's steps and tool calls; Ctrl+O expands or collapses all tool rows and run summaries globally. Thinking is never written to the session. With `activity` off, tools and `"Thinking..."` render normally.
+   In the transcript, tool rows and collapsed `"Thinking..."` stubs are hidden (`setHiddenThinkingLabel("")`; Ctrl+T still toggles full thinking blocks). While running, the live line starts as `"Working..."` and keeps each summarized step visible until a newer summary replaces it. Each step (one model turn that runs tools) records a `kind: "activity"` breadcrumb at `turn_end`. Set `tuiBreadcrumbs: true` to show each finished step in the interactive terminal as it happens. Each turn gets its own short description of what it did toward the goal, even when several turns pursue that same goal. If the side model fails, the terminal shows a fallback only if it identifies something specific, such as the file being read. Bare tool names remain available in the expanded `Worked` details. Older grouped steps remain grouped under their original description. The TUI still renders one compact clickable `▸ Worked Xs · N steps` line at `agent_end`. Clicking it toggles just that run's steps and tool calls; Ctrl+O expands or collapses all tool rows and run summaries globally. The breadcrumb setting only changes summary generation in the interactive terminal; other modes still group steps under a shared goal. After compaction, the terminal shows only entries Pi retained in its active view. Thinking is never written to the session. With `activity` off, tools and `"Thinking..."` render normally.
 2. **Auto-title.** After the first assistant reply in a session with no name, it sets a 2–4 word session name. It never overwrites a name you set, and it does not retry once it has named the session.
 
 Each breadcrumb and each generated title is persisted with `pi.appendEntry("pi-summarize", …)`. These custom entries are not sent to the LLM. Hosts can read them from the session JSONL.
@@ -48,6 +48,7 @@ Set these in `~/.pi/agent/settings.json` under the `pi-summarize` key, or overri
     "model": "anthropic/claude-haiku-5-5",
     "thinking": "low",
     "activity": true,
+    "tuiBreadcrumbs": false,
     "title": true
   }
 }
@@ -58,6 +59,7 @@ Set these in `~/.pi/agent/settings.json` under the `pi-summarize` key, or overri
 | `model` | `PI_SUMMARIZE_MODEL` | session's current model | `provider/id`. If not found, a warning is shown once and only fallback lines are used. |
 | `thinking` | `PI_SUMMARIZE_THINKING` | `off` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`. Invalid values become `off`. |
 | `activity` | `PI_SUMMARIZE_ACTIVITY` | `true` | Live working line. `0`/`false`/`off`/`no` disable it. |
+| `tuiBreadcrumbs` | `PI_SUMMARIZE_TUI_BREADCRUMBS` | `false` | Show completed activity steps in interactive terminal scrollback. Requires `activity`. |
 | `title` | `PI_SUMMARIZE_TITLE` | `true` | Auto-title. Same false values. |
 
 The extension reads `settings.json` from `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Project-level settings are not read.

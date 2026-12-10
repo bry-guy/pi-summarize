@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Container, MouseRegion, Text } from "@earendil-works/pi-tui";
-import { ActivityTracker, autoTitle, formatRunLabel, resolveConfig, type ActivityRecord, type SummarizeConfig } from "../src/core.ts";
+import { ActivityTracker, autoTitle, formatRunLabel, isGenericFallback, resolveConfig, type ActivityRecord, type SummarizeConfig } from "../src/core.ts";
 
 type Ctx = ExtensionContext;
 type Context = Parameters<Ctx["modelRegistry"]["streamSimple"]>[1];
@@ -55,9 +55,9 @@ async function complete(ctx: Ctx, cfg: SummarizeConfig, prompt: string, signal: 
 export default function (pi: ExtensionAPI) {
 	const expandedByRun = new Map<string, boolean>();
 	const lastGlobalByRun = new Map<string, boolean>();
-	registerRenderers(pi, () => cfg.activity, expandedByRun, lastGlobalByRun);
+	let cfg = resolveConfig(loadSettings(), process.env);
+	registerRenderers(pi, () => cfg, expandedByRun, lastGlobalByRun);
 	let live: Ctx | undefined; // latest context; the one captured at session_start can go stale
-	let cfg: SummarizeConfig = resolveConfig({}, {});
 	let tracker: ActivityTracker | undefined;
 	let titling = false;
 	let runStartedAt: number | undefined;
@@ -74,6 +74,7 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setHiddenThinkingLabel(cfg.activity ? "" : undefined);
 		tracker?.stop();
 		tracker = new ActivityTracker({
+			describeEveryStep: ctx.mode === "tui" && cfg.tuiBreadcrumbs,
 			complete: (prompt, signal) => complete(live!, cfg, prompt, signal, 60),
 			show: (text) => {
 				live?.ui.setWorkingMessage(text);
@@ -211,21 +212,26 @@ type Data = {
 	items?: RunItem[];
 };
 
-/**
- * Collapsed (default): tool rows and per-step activity entries render nothing; each finished run renders one
- * clickable `▸ Worked Xs · N steps` line that expands just that run's steps on left-click.
- * Expanded (Ctrl+O): tool rows render normally and all run summaries expand (clearing per-run click overrides).
- */
+function stepDescription({ text, continues, source }: Pick<Data, "text" | "continues" | "source">, descriptive: boolean) {
+	return !text || continues || (descriptive && source === "fallback" && isGenericFallback(text)) ? undefined : text;
+}
+
 function registerRenderers(
 	pi: ExtensionAPI,
-	enabled: () => boolean,
+	config: () => SummarizeConfig,
 	expandedByRun: Map<string, boolean>,
 	lastGlobalByRun: Map<string, boolean>,
 ) {
 	pi.registerEntryRenderer<Data>("pi-summarize", (entry, { expanded }, theme) => {
 		const d = entry.data;
 		// undefined, not an empty component: pi adds a spacer line before every component it is given.
-		if (!enabled() || d?.kind !== "run") return undefined;
+		const { activity, tuiBreadcrumbs } = config();
+		if (!activity || !d) return undefined;
+		if (d.kind === "activity" && tuiBreadcrumbs) {
+			const text = stepDescription(d, true);
+			return text ? new Text(`${theme.fg("accent", "◆")} ${theme.fg("muted", text)}`, 1, 0) : undefined;
+		}
+		if (d.kind !== "run") return undefined;
 		const id = entry.id || String(d.at ?? "");
 		const prevGlobal = lastGlobalByRun.get(id);
 		if (prevGlobal !== undefined && prevGlobal !== expanded) expandedByRun.delete(id);
@@ -239,10 +245,8 @@ function registerRenderers(
 			box.addChild(new Text(`${theme.fg("accent", open ? "▾" : "▸")} ${theme.fg("muted", label)}`, 0, 0));
 			if (open) {
 				for (const item of d.items ?? []) {
-					const line = item.continues
-						? theme.fg("dim", "  ↳ same goal")
-						: `  ${theme.fg("accent", "◆")} ${theme.fg("muted", item.text)}`;
-					box.addChild(new Text(line, 0, 0));
+					const text = stepDescription(item, tuiBreadcrumbs);
+					if (text) box.addChild(new Text(`  ${theme.fg("accent", "◆")} ${theme.fg("muted", text)}`, 0, 0));
 					for (const t of item.tools ?? []) box.addChild(new Text(theme.fg("dim", `    ${t}`), 0, 0));
 				}
 			}
@@ -259,7 +263,7 @@ function registerRenderers(
 
 	pi.registerToolRenderer((toolName, next): Renderers | undefined => {
 		const inner = next();
-		if (!enabled()) return inner;
+		if (!config().activity) return inner;
 		// renderShell "self" lets an empty render collapse the row to zero lines; when expanded we draw the shell ourselves.
 		type Theme = Parameters<NonNullable<Renderers["renderCall"]>>[1];
 		const shell = (child: unknown, theme: Theme, ctx: { isPartial: boolean; isError: boolean }) => {

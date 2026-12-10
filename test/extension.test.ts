@@ -12,6 +12,7 @@ writeFileSync(
 );
 process.env.PI_CODING_AGENT_DIR = settingsDir;
 delete process.env.PI_SUMMARIZE_MODEL;
+delete process.env.PI_SUMMARIZE_TUI_BREADCRUMBS;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -55,6 +56,7 @@ describe("extension wiring", () => {
 		sessionName = name;
 		ctx = {
 			hasUI: true,
+			mode: "tui",
 			model: { provider: "openai", id: "gpt-session" },
 			ui: {
 				setWorkingMessage: (m?: string) => working.push(m),
@@ -68,7 +70,9 @@ describe("extension wiring", () => {
 				streamSimple: (model: any, context: any, opts: any) => {
 					const prompt = context.messages[0].content[0].text as string;
 					streamCalls.push({ provider: model.provider, id: model.id, reasoning: opts.reasoning, prompt });
-					const text = prompt.includes("2-4 word title") ? '"Fix Sync Adapter."' : "Checking the sync adapter…";
+					const text = prompt.includes("2-4 word title") ? '"Fix Sync Adapter."'
+						: prompt.includes("npm test") ? "Running sync tests to reproduce the failure"
+						: "Checking the sync adapter…";
 					return {
 						async *[Symbol.asyncIterator]() {
 							yield { type: "done", message: { content: [{ type: "text", text }] } };
@@ -145,6 +149,46 @@ describe("extension wiring", () => {
 		assert.deepEqual(names, ["Fix Sync Adapter"]);
 		const title = appended.find((e) => e.data.kind === "title");
 		assert.equal(title?.data.auto, true);
+	});
+
+	it("shows completed terminal steps before the Worked rollup when enabled", async (t) => {
+		process.env.PI_SUMMARIZE_TUI_BREADCRUMBS = "1";
+		t.after(() => { delete process.env.PI_SUMMARIZE_TUI_BREADCRUMBS; });
+		reset();
+		await handlers.session_start({ reason: "startup" }, ctx);
+		await handlers.before_agent_start({ prompt: "fix sync" }, ctx);
+		const plainTheme = { fg: (_color: string, text: string) => text };
+		const render = (entry: (typeof appended)[number], expanded = false) =>
+			entryRenderer?.(entry, { expanded }, plainTheme)?.render(120).join("\n") ?? "";
+
+		await handlers.turn_start({ turnIndex: 0 }, ctx);
+		await handlers.tool_execution_start({ toolCallId: "t1", toolName: "read", args: { path: "src/sync.ts" } }, ctx);
+		await handlers.turn_end({}, ctx);
+		assert.deepEqual(appended.map((entry) => entry.data.kind), ["activity"]);
+		assert.match(render(appended[0]), /◆ Checking the sync adapter/);
+
+		await handlers.turn_start({ turnIndex: 1 }, ctx);
+		await handlers.tool_execution_start({ toolCallId: "t2", toolName: "bash", args: { command: "npm test" } }, ctx);
+		await handlers.turn_end({}, ctx);
+		assert.equal(appended[1].data.continues, undefined);
+		assert.match(render(appended[1]), /◆ Running sync tests to reproduce the failure/);
+		assert.doesNotMatch(render(appended[1]), /npm test|Checking the sync adapter/);
+
+		ctx.modelRegistry.hasConfiguredAuth = () => false;
+		await handlers.turn_start({ turnIndex: 2 }, ctx);
+		await handlers.tool_execution_start({ toolCallId: "t3", toolName: "codemode", args: {} }, ctx);
+		await handlers.turn_end({}, ctx);
+		assert.equal(render(appended[2]), "", "no bare tool-name breadcrumb when the summary model is unavailable");
+		assert.equal(working.includes("Running codemode…"), false);
+
+		await handlers.agent_end({ messages: [] }, ctx);
+		assert.deepEqual(appended.map((entry) => entry.data.kind), ["activity", "activity", "activity", "run"]);
+		assert.match(render(appended[3]), /▸ Worked.*3 steps/);
+		const expanded = render(appended[3], true);
+		assert.match(expanded, /Checking the sync adapter/);
+		assert.match(expanded, /Running sync tests to reproduce the failure/);
+		assert.match(expanded, /codemode\(/);
+		assert.doesNotMatch(expanded, /same goal|Running codemode/);
 	});
 
 	it("never renames a session the user already named", async () => {
