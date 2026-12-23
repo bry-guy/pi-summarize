@@ -36,6 +36,26 @@ function resolveModel(ctx: Ctx, spec: string | undefined) {
 	return slash > 0 ? ctx.modelRegistry.find(spec.slice(0, slash), spec.slice(slash + 1)) : undefined;
 }
 
+type CooldownHook = {
+	reportFailure?: (provider: string, model: string, errorMessage?: string) => void;
+	reportSuccess?: (provider: string, model: string) => void;
+};
+
+/**
+ * Tell a model router in this process (such as a `tier/*` virtual model) how the model it picked fared.
+ * Side-model calls run outside pi's agent loop, so the router can't see their failures otherwise.
+ */
+function reportOutcome(message: { provider?: string; model?: string; stopReason?: string; errorMessage?: string } | undefined) {
+	const hook = (globalThis as Record<symbol, CooldownHook | undefined>)[Symbol.for("pi.model-cooldown")];
+	if (!hook || !message?.provider || !message.model || message.stopReason === "aborted") return;
+	try {
+		if (message.stopReason === "error") hook.reportFailure?.(message.provider, message.model, message.errorMessage);
+		else hook.reportSuccess?.(message.provider, message.model);
+	} catch {
+		// Router bookkeeping must never break summaries.
+	}
+}
+
 /** One side-model call. Rejects when no usable model exists, the call fails, or the signal aborts. */
 async function complete(ctx: Ctx, cfg: SummarizeConfig, prompt: string, signal: AbortSignal, maxTokens: number) {
 	const model = resolveModel(ctx, cfg.model);
@@ -46,8 +66,14 @@ async function complete(ctx: Ctx, cfg: SummarizeConfig, prompt: string, signal: 
 	const options = { ...(cfg.thinking === "off" ? {} : { reasoning: cfg.thinking }), signal, maxTokens };
 	const stream = ctx.modelRegistry.streamSimple(model, context, options);
 	for await (const event of stream) {
-		if (event.type === "done") return textOf(event.message.content);
-		if (event.type === "error") throw new Error("summary model error");
+		if (event.type === "done") {
+			reportOutcome(event.message);
+			return textOf(event.message.content);
+		}
+		if (event.type === "error") {
+			reportOutcome(event.error);
+			throw new Error("summary model error");
+		}
 	}
 	throw new Error("summary stream ended without a result");
 }
