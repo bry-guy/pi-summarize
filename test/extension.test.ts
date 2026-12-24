@@ -19,7 +19,7 @@ describe("extension wiring", () => {
 	let handlers: Record<string, (event: any, ctx: any) => Promise<void>>;
 	let appended: { type: string; data: any }[];
 	let names: string[];
-	let streamCalls: { provider: string; id: string; reasoning?: string; prompt: string }[];
+	let streamCalls: { provider: string; id: string; reasoning?: string; cacheRetention?: string; prompt: string }[];
 	let working: (string | undefined)[];
 	let hiddenThinkingLabels: (string | undefined)[];
 	let emitted: { channel: string; payload: any }[];
@@ -67,7 +67,13 @@ describe("extension wiring", () => {
 				hasConfiguredAuth: () => true,
 				streamSimple: (model: any, context: any, opts: any) => {
 					const prompt = context.messages[0].content[0].text as string;
-					streamCalls.push({ provider: model.provider, id: model.id, reasoning: opts.reasoning, prompt });
+					streamCalls.push({
+						provider: model.provider,
+						id: model.id,
+						reasoning: opts.reasoning,
+						cacheRetention: opts.cacheRetention,
+						prompt,
+					});
 					const text = prompt.includes("2-4 word title") ? '"Fix Sync Adapter."' : "Checking the sync adapter…";
 					return {
 						async *[Symbol.asyncIterator]() {
@@ -94,6 +100,7 @@ describe("extension wiring", () => {
 		assert.equal(streamCalls[0].provider, "anthropic");
 		assert.equal(streamCalls[0].id, "claude-haiku-5-5");
 		assert.equal(streamCalls[0].reasoning, "low");
+		assert.equal(streamCalls[0].cacheRetention, "none");
 		assert.deepEqual(working, ["Working...", "Checking the sync adapter…"], "starts with Working..., then keeps the summary across turn_end");
 		assert.deepEqual(
 			emitted.filter((e) => e.channel === "pi-summarize:working").map((e) => e.payload.text),

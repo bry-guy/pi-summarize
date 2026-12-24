@@ -63,7 +63,12 @@ async function complete(ctx: Ctx, cfg: SummarizeConfig, prompt: string, signal: 
 	const context: Context = {
 		messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
 	};
-	const options = { ...(cfg.thinking === "off" ? {} : { reasoning: cfg.thinking }), signal, maxTokens };
+	const options = {
+		...(cfg.thinking === "off" ? {} : { reasoning: cfg.thinking }),
+		cacheRetention: "none" as const,
+		signal,
+		maxTokens,
+	};
 	const stream = ctx.modelRegistry.streamSimple(model, context, options);
 	for await (const event of stream) {
 		if (event.type === "done") {
