@@ -9,6 +9,7 @@ export interface SummarizeConfig {
 	model?: string;
 	thinking: ThinkingLevel;
 	activity: boolean;
+	tuiBreadcrumbs: boolean;
 	title: boolean;
 	/** Shortest wait between live-line summaries while text or thinking streams. Tool starts don't wait for it. */
 	intervalMs: number;
@@ -37,6 +38,7 @@ export function resolveConfig(settings: unknown, env: Record<string, string | un
 		model: model?.trim() || undefined,
 		thinking,
 		activity: flag(env.PI_SUMMARIZE_ACTIVITY ?? own.activity, true),
+		tuiBreadcrumbs: flag(env.PI_SUMMARIZE_TUI_BREADCRUMBS ?? own.tuiBreadcrumbs, false),
 		title: flag(env.PI_SUMMARIZE_TITLE ?? own.title, true),
 		intervalMs: count(env.PI_SUMMARIZE_INTERVAL_MS ?? own.intervalMs, 2000),
 		maxTokens: count(env.PI_SUMMARIZE_MAX_TOKENS ?? own.maxTokens, 300),
@@ -72,6 +74,8 @@ export function fallbackLine(tool?: ToolActivity): string {
 	if (name === "ls") return `Listing ${clip(path ?? "files", 30).replace(/…$/, "")}…`;
 	return `Running ${tool.name}…`;
 }
+
+export const isGenericFallback = (line: string): boolean => /^(?:Working|Thinking|Running .+)…$/.test(line);
 
 const ELAPSED = / · (?:\d+h ?)?(?:\d+m ?)?\d+s$/;
 
@@ -160,6 +164,8 @@ export interface TrackerOptions {
 	/** Shows a line in the working indicator; undefined restores the default. */
 	show(text: string | undefined): void;
 	record(entry: ActivityRecord): void;
+	/** Describe every tool-bearing step individually instead of collapsing repeated goals into SAME/continues. */
+	describeEveryStep?: boolean;
 	/** Shortest wait between summaries while text or thinking streams. */
 	debounceMs?: number;
 	timeoutMs?: number;
@@ -315,7 +321,7 @@ export class ActivityTracker {
 		dbg({ ev: "turnEnd", turn, line, source, fresh, continues: fresh && this.continues });
 		// Thinking is never recorded: model reasoning as plain text in a session file can get later requests that read it blocked.
 		const entry = { at: Date.now(), turn, toolCallIds: step.ids, tools: step.tools };
-		if (this.crumb && (line === this.crumb || (!leadIn && (continues || source === "fallback" || similarLine(this.crumb, line))))) {
+		if (!this.opts.describeEveryStep && this.crumb && (line === this.crumb || (!leadIn && (continues || source === "fallback" || similarLine(this.crumb, line))))) {
 			// Recorded anyway, so hosts can group this step's tool calls under the breadcrumb it merged into.
 			this.opts.record({ text: this.crumb, source, continues: true, ...entry });
 			return;
@@ -428,9 +434,18 @@ export class ActivityTracker {
 		if (!this.held) this.stale = false;
 		if (this.lastTurn !== turn) [this.continues, this.stepLine] = [false, undefined];
 		this.lastTurn = turn;
-		if (text) this.continues = same; // the latest answer saw the most of the step
-		if (same) return; // nothing new to say; keep whatever is showing (possibly just the spinner)
-		const line = text ?? fallbackLine(this.lastTool);
+		if (same) {
+			if (!this.opts.describeEveryStep) {
+				this.continues = true;
+				return; // nothing new to say; keep whatever is showing (possibly just the spinner)
+			}
+			text = undefined;
+		} else if (text) {
+			this.continues = false; // the latest answer saw the most of the step
+		}
+		const fallback = fallbackLine(this.lastTool);
+		if (this.opts.describeEveryStep && text === this.crumb && !isGenericFallback(fallback)) text = undefined;
+		const line = text ?? fallback;
 		if (text || this.stepLine === undefined) {
 			this.stepLine = line;
 			this.lastSource = text ? "model" : "fallback";
@@ -442,6 +457,7 @@ export class ActivityTracker {
 		if (line === this.last || (fromModel && similarLine(this.last, line))) return;
 		// Generic "Working…" fallback never replaces an active summary (and begin() already shows "Working...").
 		if (line === "Working…" || line === DEFAULT_WORKING) return;
+		if (this.opts.describeEveryStep && !fromModel && isGenericFallback(line)) return;
 		this.last = line;
 		dbg({ ev: "show", line });
 		if (!this.progress) this.opts.show(line); // a tool's own progress wins while it runs
@@ -449,6 +465,8 @@ export class ActivityTracker {
 
 	private prompt(): string {
 		const leadIn = this.step.text.trim();
+		const describeEveryStep = this.opts.describeEveryStep;
+		const tools = describeEveryStep ? this.step.tools.slice(-4) : this.tools;
 		return [
 			"You narrate the GOAL of a coding agent's current step, not the command it runs.",
 			"Infer intent from the agent's lead-in for this step, the user's request, and the step's tool calls.",
@@ -458,14 +476,15 @@ export class ActivityTracker {
 			"Reply with ONE line, at most 12 words, present-progressive.",
 			"No quotes, no preamble, no trailing period. Output only the line.",
 			"If the agent is waiting, polling, sleeping or retrying, name the goal it is waiting on (\"Publishing the package to npm\"), never the wait itself (\"Waiting on npm login\").",
-			this.crumb && leadIn ? `Previous step: ${this.crumb}. Describe what is new in this step; do not repeat it.` : "",
-			this.crumb && !leadIn ? `Previous step: ${this.crumb}\nIf this step pursues the same goal, even reworded, reply exactly SAME.` : "",
-			!this.crumb && this.last && !leadIn ? `Current line: ${this.last}\nIf it still describes the work, reply exactly SAME.` : "",
+			describeEveryStep ? 'Describe the current action and how it advances the goal, even if the goal is unchanged. Never reply SAME. Example: "Replaying the failing request to isolate the auth check".' : "",
+			this.crumb && (describeEveryStep || leadIn) ? `Previous step: ${this.crumb}. Describe what is new in this step; do not repeat it.` : "",
+			!describeEveryStep && this.crumb && !leadIn ? `Previous step: ${this.crumb}\nIf this step pursues the same goal, even reworded, reply exactly SAME.` : "",
+			!describeEveryStep && !this.crumb && this.last && !leadIn ? `Current line: ${this.last}\nIf it still describes the work, reply exactly SAME.` : "",
 			"",
 			"<context>",
 			this.userPrompt ? `User asked: ${clip(this.userPrompt, 300)}` : "",
 			leadIn ? `Agent's lead-in for this step: ${clip(leadIn, 400)}` : "",
-			this.tools.length ? `Recent tool calls (latest last): ${this.tools.join("; ")}` : "",
+			tools.length ? `${describeEveryStep ? "Current" : "Recent"} tool calls (latest last): ${tools.join("; ")}` : "",
 			!leadIn && this.text.trim() ? `Assistant text tail: ${clip(this.text, 600)}` : "",
 			this.thinking.trim() ? `Thinking tail: ${clip(this.thinking, 300)}` : "",
 			"</context>",
