@@ -28,21 +28,22 @@ function harness(complete: (p: string, s: AbortSignal) => Promise<string>, extra
 
 describe("resolveConfig", () => {
 	it("defaults: session model, thinking off, both features on", () => {
-		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, title: true, intervalMs: 2000, maxTokens: 300 });
+		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, tuiBreadcrumbs: false, title: true, intervalMs: 2000, maxTokens: 300 });
 	});
 
 	it("reads settings.json key and lets env override it", () => {
-		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", title: false, intervalMs: 4000, maxTokens: 120 } };
+		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", tuiBreadcrumbs: true, title: false, intervalMs: 4000, maxTokens: 120 } };
 		assert.deepEqual(resolveConfig(settings, {}), {
 			model: "anthropic/claude-haiku-5-5",
 			thinking: "low",
 			activity: true,
+			tuiBreadcrumbs: true,
 			title: false,
 			intervalMs: 4000,
 			maxTokens: 120,
 		});
-		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false", PI_SUMMARIZE_INTERVAL_MS: "3000", PI_SUMMARIZE_MAX_TOKENS: "500" };
-		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, title: true, intervalMs: 3000, maxTokens: 500 });
+		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false", PI_SUMMARIZE_TUI_BREADCRUMBS: "0", PI_SUMMARIZE_INTERVAL_MS: "3000", PI_SUMMARIZE_MAX_TOKENS: "500" };
+		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, tuiBreadcrumbs: false, title: true, intervalMs: 3000, maxTokens: 500 });
 	});
 
 	it("uses the default for a wait or cap that isn't a usable whole number", () => {
