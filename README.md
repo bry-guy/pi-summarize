@@ -2,7 +2,7 @@
 
 A [pi](https://github.com/earendil-works/pi) extension package with two features, both driven by a cheap side model:
 
-1. **Live activity line.** While the agent works, the working indicator shows one short, specific present-progressive line (≤ 12 words) describing the goal rather than the command, e.g. `Checking why the sync test fails`. Tool calls summarize immediately; text and thinking summarize at most every ~2 s. Subagents run their own copy of the extension and narrate themselves; the parent shows only what a tool reports as its own progress. While a tool runs, the line shows elapsed time every 5 s (display only, not recorded), so long waits visibly move. Only pi-projects' `role_agent` (which reports what the role run is doing) replaces the line with the last line of its own progress (`onUpdate` partial results) plus the elapsed time, until it ends; other tools' progress (bash's raw log, subagents' tool counts) leaves the line alone. Calls are cancelled when superseded or when the run ends, and failures or timeouts (10 s) fall back to a deterministic line such as `Reading files.js…` or `Working…`.
+1. **Live activity line.** While the agent works, the working indicator shows one short, specific present-progressive line (≤ 12 words) describing the goal rather than the command, e.g. `Checking why the sync test fails`. Tool calls summarize immediately; text and thinking summarize at most every `intervalMs` (2 s). Only one summary runs at a time: activity that arrives meanwhile waits for it, then one more summary covers the latest activity, so a model that is slower than the updates still gets its lines on screen. A line that arrives after its step has ended shows until the new step has its own, but is never recorded for the new step. Subagents run their own copy of the extension and narrate themselves; the parent shows only what a tool reports as its own progress. While a tool runs, the line shows elapsed time every 5 s (display only, not recorded), so long waits visibly move. Only pi-projects' `role_agent` (which reports what the role run is doing) replaces the line with the last line of its own progress (`onUpdate` partial results) plus the elapsed time, until it ends; other tools' progress (bash's raw log, subagents' tool counts) leaves the line alone. Calls are cancelled only when the run ends, and failures or timeouts (10 s) fall back to a deterministic line such as `Reading files.js…` or `Working…`.
 
    In the transcript, tool rows and collapsed `"Thinking..."` stubs are hidden (`setHiddenThinkingLabel("")`; Ctrl+T still toggles full thinking blocks). While running, the live line starts as `"Working..."` and keeps each summarized step visible until a newer summary replaces it. Each step (one model turn that runs tools) still records a `kind: "activity"` breadcrumb at `turn_end` for non-TUI hosts, and at `agent_end` the TUI renders one compact clickable `▸ Worked Xs · N steps` line for the run. Clicking it toggles just that run's steps and tool calls; Ctrl+O expands or collapses all tool rows and run summaries globally. Thinking is never written to the session. With `activity` off, tools and `"Thinking..."` render normally.
 2. **Auto-title.** After the first assistant reply in a session with no name, it sets a 2–4 word session name. It never overwrites a name you set, and it does not retry once it has named the session.
@@ -48,7 +48,9 @@ Set these in `~/.pi/agent/settings.json` under the `pi-summarize` key, or overri
     "model": "anthropic/claude-haiku-5-5",
     "thinking": "low",
     "activity": true,
-    "title": true
+    "title": true,
+    "intervalMs": 2000,
+    "maxTokens": 300
   }
 }
 ```
@@ -59,6 +61,10 @@ Set these in `~/.pi/agent/settings.json` under the `pi-summarize` key, or overri
 | `thinking` | `PI_SUMMARIZE_THINKING` | `off` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`. Invalid values become `off`. |
 | `activity` | `PI_SUMMARIZE_ACTIVITY` | `true` | Live working line. `0`/`false`/`off`/`no` disable it. |
 | `title` | `PI_SUMMARIZE_TITLE` | `true` | Auto-title. Same false values. |
+| `intervalMs` | `PI_SUMMARIZE_INTERVAL_MS` | `2000` | Shortest wait, in milliseconds, between live-line summaries while text or thinking streams. Tool calls and an update that waited for a running summary don't wait for it. Raise it for fewer calls. |
+| `maxTokens` | `PI_SUMMARIZE_MAX_TOKENS` | `300` | Output token cap for one live-line summary. The line itself stays at 12 words or fewer; the rest is room for models whose thinking can't be turned off, which would otherwise return an empty line. |
+
+`intervalMs` and `maxTokens` must be whole numbers from 1 up; anything else becomes the default. Changes apply from the next session start.
 
 The extension reads `settings.json` from `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Project-level settings are not read.
 

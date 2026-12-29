@@ -10,12 +10,22 @@ export interface SummarizeConfig {
 	thinking: ThinkingLevel;
 	activity: boolean;
 	title: boolean;
+	/** Shortest wait between live-line summaries while text or thinking streams. Tool starts don't wait for it. */
+	intervalMs: number;
+	/** Output token cap for one live-line summary, including any thinking the model can't turn off. */
+	maxTokens: number;
 }
 
 const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 
 const flag = (value: unknown, fallback: boolean): boolean =>
 	value === undefined || value === null ? fallback : !/^(0|false|off|no)$/i.test(String(value));
+
+/** A whole number from 1 up to setTimeout's limit; anything else becomes the fallback. */
+const count = (value: unknown, fallback: number): number => {
+	const n = /^\s*\d+\s*$/.test(String(value)) ? Number(value) : 0;
+	return n >= 1 && n <= 2 ** 31 - 1 ? n : fallback;
+};
 
 /** Env (PI_SUMMARIZE_*) wins over the "pi-summarize" key in settings.json. */
 export function resolveConfig(settings: unknown, env: Record<string, string | undefined>): SummarizeConfig {
@@ -28,6 +38,8 @@ export function resolveConfig(settings: unknown, env: Record<string, string | un
 		thinking,
 		activity: flag(env.PI_SUMMARIZE_ACTIVITY ?? own.activity, true),
 		title: flag(env.PI_SUMMARIZE_TITLE ?? own.title, true),
+		intervalMs: count(env.PI_SUMMARIZE_INTERVAL_MS ?? own.intervalMs, 2000),
+		maxTokens: count(env.PI_SUMMARIZE_MAX_TOKENS ?? own.maxTokens, 300),
 	};
 }
 
@@ -148,11 +160,12 @@ export interface TrackerOptions {
 	/** Shows a line in the working indicator; undefined restores the default. */
 	show(text: string | undefined): void;
 	record(entry: ActivityRecord): void;
+	/** Shortest wait between summaries while text or thinking streams. */
 	debounceMs?: number;
 	timeoutMs?: number;
 	/** How long turnEnd waits for the step's live line before using the fallback. */
 	stepWaitMs?: number;
-	/** Delay before a step's first summary; later ones use debounceMs. */
+	/** Delay before a step's first summary, if debounceMs has already passed since the last one began. */
 	firstDebounceMs?: number;
 	/** While a tool runs with no new line, re-show the line with elapsed time this often. 0 disables. */
 	heartbeatMs?: number;
@@ -176,7 +189,18 @@ export class ActivityTracker {
 	private timer?: ReturnType<typeof setTimeout>;
 	private inflight?: AbortController;
 	private pending?: Promise<void>;
+	/** Bumped by stop(), so a call from before it can't touch what comes after. */
 	private seq = 0;
+	/** Counts new activity; a summary is only worth a call when this moved since the last one. */
+	private activity = 0;
+	private summarized = 0;
+	private startedAt = -Infinity;
+	/** Activity arrived while a summary was running: run one more, on the latest activity, when it ends. */
+	private held = false;
+	/** turnEnd is waiting for the step's line, so the first line about the step is enough. */
+	private ending = false;
+	/** The last turn whose line came from a call that saw the step's lead-in or a tool call, not just early thinking. */
+	private settledTurn = -1;
 	private last?: string;
 	private lastTurn = -1;
 	/** The model's line for the current step, kept even when the display suppressed it. */
@@ -207,6 +231,10 @@ export class ActivityTracker {
 		this.last = undefined;
 		this.text = "";
 		this.thinking = "";
+		// Turn numbers restart with each run, so the last run's line must not pass for this run's.
+		this.lastTurn = this.flushedTurn = this.settledTurn = -1;
+		this.stepLine = undefined;
+		this.continues = false;
 		this.opts.show(DEFAULT_WORKING);
 	}
 
@@ -217,16 +245,18 @@ export class ActivityTracker {
 
 	thinkingDelta(delta: string): void {
 		this.thinking = tail(this.thinking + delta, 400);
+		this.activity++;
 		this.schedule();
 	}
 
 	textDelta(delta: string): void {
 		this.text = tail(this.text + delta, 600);
 		this.step.text = tail(this.step.text + delta, 600);
+		this.activity++;
 		this.schedule();
 	}
 
-	/** Tool calls are the most informative boundary, so they summarize immediately. */
+	/** Tool calls are the most informative boundary, so they summarize as soon as no other summary is running. */
 	toolStart(toolCallId: string, name: string, args?: Record<string, unknown>): void {
 		this.lastTool = { name, args };
 		this.toolSince = Date.now();
@@ -236,6 +266,7 @@ export class ActivityTracker {
 		this.tools = [...this.tools, call].slice(-4);
 		this.step.tools.push(call);
 		this.step.ids.push(toolCallId);
+		this.activity++;
 		this.kick();
 	}
 
@@ -253,22 +284,28 @@ export class ActivityTracker {
 			this.progress = undefined;
 			this.opts.show(this.last ?? DEFAULT_WORKING); // the normal line returns
 		}
-		this.schedule();
 	}
 
 	/**
 	 * A step that ran tools ends: record one breadcrumb for the run summary and non-TUI hosts.
-	 * Waits briefly for the step's live line; keeps the live line visible across turns until a newer summary replaces it.
+	 * Waits briefly for the step's live line unless it already has a good one; keeps the live line visible across turns until a newer summary replaces it.
 	 */
 	async turnEnd(): Promise<void> {
 		const step = this.step;
 		const turn = this.turn;
 		if (!step.ids.length) return;
-		this.step = { text: "", tools: [], ids: [] };
-		if (this.pending) {
+		if (this.pending && this.settledTurn !== turn) {
 			let timer: ReturnType<typeof setTimeout> | undefined;
+			this.ending = true;
 			await Promise.race([this.pending, new Promise((r) => (timer = setTimeout(r, this.opts.stepWaitMs ?? 2500)))]);
+			this.ending = false;
 			clearTimeout(timer);
+		}
+		// Reset only now: a held summary that started during the wait still needed this step's lead-in and tools.
+		if (this.step === step) {
+			this.step = { text: "", tools: [], ids: [] };
+			this.clearTimer();
+			this.held = false; // the step is over, so one more summary of it would be wasted
 		}
 		const fresh = this.stepLine !== undefined && this.lastTurn === turn;
 		const line = fresh ? (this.stepLine as string) : fallbackLine(this.lastTool);
@@ -309,6 +346,7 @@ export class ActivityTracker {
 		this.progress = undefined;
 		this.inflight?.abort();
 		this.inflight = undefined;
+		this.held = false;
 		this.seq++;
 		this.last = undefined;
 		this.opts.show(undefined);
@@ -316,10 +354,14 @@ export class ActivityTracker {
 
 	/** Max-wait debounce: the first event in a window arms one flush, so long streams still update. */
 	private schedule(): void {
-		if (this.timer) return;
+		if (this.timer || this.held) return;
+		let wait = this.opts.debounceMs ?? 2000;
 		// A step's first line comes quickly so short thinking phases still get one; later updates are throttled.
-		const first = this.flushedTurn !== this.turn;
-		this.timer = setTimeout(() => this.kick(), first ? (this.opts.firstDebounceMs ?? 800) : (this.opts.debounceMs ?? 2000));
+		// Right after another call it still keeps the full distance, so quick steps don't double the calls.
+		if (this.flushedTurn !== this.turn) {
+			wait = Math.max(Math.min(this.opts.firstDebounceMs ?? 800, wait), wait - (Date.now() - this.startedAt));
+		}
+		this.timer = setTimeout(() => this.kick(), wait);
 	}
 
 	private clearTimer(): void {
@@ -327,42 +369,77 @@ export class ActivityTracker {
 		this.timer = undefined;
 	}
 
+	/** Summarize now, or right after the running summary: cancelling it would starve a model slower than the updates. */
 	private kick(): void {
-		this.flushedTurn = this.turn;
-		this.pending = this.flush();
+		this.clearTimer();
+		if (this.summarized === this.activity) return;
+		if (this.inflight) this.held = true;
+		else this.pending = this.run();
 	}
 
-	/** Updates the live working line only; breadcrumbs are recorded per step in turnEnd. */
-	private async flush(): Promise<void> {
-		this.clearTimer();
-		const seq = ++this.seq;
-		this.inflight?.abort();
+	/** One summary at a time, repeated while activity was held. Nothing awaits between two, so kick() can't slip in a second. */
+	private async run(): Promise<void> {
+		const seq = this.seq;
+		do {
+			this.held = false;
+			this.flushedTurn = this.turn;
+			this.summarized = this.activity;
+			this.startedAt = Date.now();
+			const turn = this.turn;
+			const informed = this.step.text.trim() !== "" || this.step.ids.length > 0;
+			const text = await this.summarize();
+			dbg({ ev: "reply", turn, now: this.turn, text, stopped: seq !== this.seq, held: this.held, leadIn: this.step.text.length, crumb: this.crumb });
+			if (seq !== this.seq) return; // stop() ended this run
+			this.apply(turn, text);
+			if (text && text !== "SAME" && turn === this.turn) {
+				if (informed) this.settledTurn = turn;
+				// The agent is waiting on turnEnd: settle for this line rather than make it wait for a second call.
+				if (this.ending) this.held = false;
+			}
+		} while (this.held);
+		this.inflight = undefined;
+	}
+
+	/** The model's line, or undefined when the call fails, times out, or returns nothing usable. */
+	private async summarize(): Promise<string | undefined> {
 		const ctl = new AbortController();
 		this.inflight = ctl;
 		const timeout = setTimeout(() => ctl.abort(), this.opts.timeoutMs ?? 10_000);
-		let text: string | undefined;
+		// Raced, so a call that ignores its signal can't hold up every later summary.
+		const aborted = new Promise<never>((_, reject) => ctl.signal.addEventListener("abort", () => reject(new Error("aborted"))));
 		try {
-			text = cleanLine(await this.opts.complete(this.prompt(), ctl.signal));
+			return cleanLine(await Promise.race([this.opts.complete(this.prompt(), ctl.signal), aborted]));
 		} catch {
-			text = undefined; // fail silently to the fallback below
+			return undefined; // fail silently to the fallback line
 		} finally {
 			clearTimeout(timeout);
 		}
-		dbg({ ev: "reply", turn: this.turn, text, superseded: seq !== this.seq, leadIn: this.step.text.length, crumb: this.crumb });
-		if (seq !== this.seq) return; // a newer flush or stop() superseded this one
-		this.stale = false;
-		this.inflight = undefined;
-		const same = text?.toUpperCase() === "SAME";
-		if (this.lastTurn !== this.turn) [this.continues, this.stepLine] = [false, undefined];
-		this.lastTurn = this.turn;
-		if (same) {
-			this.continues = true;
-			return; // nothing new to say; keep whatever is showing (possibly just the spinner)
+	}
+
+	/** Updates the live working line only; breadcrumbs are recorded per step in turnEnd. */
+	private apply(turn: number, text: string | undefined): void {
+		const same = text === "SAME";
+		if (turn !== this.turn) {
+			// The step this describes is over. Its line is still newer than the one on screen, so show it until the
+			// current step has its own, but never count it as the current step's line (breadcrumb, heartbeat).
+			if (text && !same) this.display(text, true);
+			return;
 		}
+		if (!this.held) this.stale = false;
+		if (this.lastTurn !== turn) [this.continues, this.stepLine] = [false, undefined];
+		this.lastTurn = turn;
+		if (text) this.continues = same; // the latest answer saw the most of the step
+		if (same) return; // nothing new to say; keep whatever is showing (possibly just the spinner)
 		const line = text ?? fallbackLine(this.lastTool);
-		this.lastSource = text ? "model" : "fallback";
-		if (text || this.stepLine === undefined) this.stepLine = line;
-		if (line === this.last || (text && similarLine(this.last, line))) return;
+		if (text || this.stepLine === undefined) {
+			this.stepLine = line;
+			this.lastSource = text ? "model" : "fallback";
+		}
+		this.display(line, text !== undefined);
+	}
+
+	private display(line: string, fromModel: boolean): void {
+		if (line === this.last || (fromModel && similarLine(this.last, line))) return;
 		// Generic "Working…" fallback never replaces an active summary (and begin() already shows "Working...").
 		if (line === "Working…" || line === DEFAULT_WORKING) return;
 		this.last = line;

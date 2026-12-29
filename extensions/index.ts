@@ -105,7 +105,8 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setHiddenThinkingLabel(cfg.activity ? "" : undefined);
 		tracker?.stop();
 		tracker = new ActivityTracker({
-			complete: (prompt, signal) => complete(live!, cfg, prompt, signal, 60),
+			complete: (prompt, signal) => complete(live!, cfg, prompt, signal, cfg.maxTokens),
+			debounceMs: cfg.intervalMs,
 			show: (text) => {
 				live?.ui.setWorkingMessage(text);
 				pi.events?.emit("pi-summarize:working", { text: text ?? null });
