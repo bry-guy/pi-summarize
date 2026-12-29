@@ -152,6 +152,8 @@ describe("extension wiring", () => {
 
 		assert.equal(working.at(-1), undefined, "default working line restored");
 		assert.deepEqual(names, ["Fix Sync Adapter"]);
+		assert.equal(streamCalls.at(-1)?.prompt.includes("2-4 word title"), true);
+		assert.equal(streamCalls.at(-1)?.maxTokens, 450, "titles share the configured cap");
 		const title = appended.find((e) => e.data.kind === "title");
 		assert.equal(title?.data.auto, true);
 	});

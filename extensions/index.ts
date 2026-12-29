@@ -212,7 +212,7 @@ export default function (pi: ExtensionAPI) {
 				getName: () => pi.getSessionName(),
 				setName: (name) => pi.setSessionName(name),
 				record: (entry) => pi.appendEntry("pi-summarize", entry),
-				complete: (prompt) => complete(live!, cfg, prompt, AbortSignal.timeout(15_000), 30),
+				complete: (prompt) => complete(live!, cfg, prompt, AbortSignal.timeout(15_000), cfg.maxTokens),
 				firstUser: textOf(firstUser?.content),
 				firstAssistant: textOf(firstAssistant?.content),
 			});

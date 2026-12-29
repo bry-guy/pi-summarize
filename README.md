@@ -62,7 +62,7 @@ Set these in `~/.pi/agent/settings.json` under the `pi-summarize` key, or overri
 | `activity` | `PI_SUMMARIZE_ACTIVITY` | `true` | Live working line. `0`/`false`/`off`/`no` disable it. |
 | `title` | `PI_SUMMARIZE_TITLE` | `true` | Auto-title. Same false values. |
 | `intervalMs` | `PI_SUMMARIZE_INTERVAL_MS` | `2000` | Shortest wait, in milliseconds, between live-line summaries while text or thinking streams. Tool calls and an update that waited for a running summary don't wait for it. Raise it for fewer calls. |
-| `maxTokens` | `PI_SUMMARIZE_MAX_TOKENS` | `300` | Output token cap for one live-line summary. The line itself stays at 12 words or fewer; the rest is room for models whose thinking can't be turned off, which would otherwise return an empty line. |
+| `maxTokens` | `PI_SUMMARIZE_MAX_TOKENS` | `300` | Output token cap for one live-line summary or session title. Lines stay at 12 words or fewer and titles at 2–4 words; the rest is room for models whose thinking can't be turned off, which would otherwise return nothing. |
 
 `intervalMs` and `maxTokens` must be whole numbers from 1 up; anything else becomes the default. Changes apply from the next session start.
 

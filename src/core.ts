@@ -12,7 +12,7 @@ export interface SummarizeConfig {
 	title: boolean;
 	/** Shortest wait between live-line summaries while text or thinking streams. Tool starts don't wait for it. */
 	intervalMs: number;
-	/** Output token cap for one live-line summary, including any thinking the model can't turn off. */
+	/** Output token cap for one live-line summary or session title, including any thinking the model can't turn off. */
 	maxTokens: number;
 }
 
