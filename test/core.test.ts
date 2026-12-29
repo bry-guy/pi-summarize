@@ -28,19 +28,28 @@ function harness(complete: (p: string, s: AbortSignal) => Promise<string>, extra
 
 describe("resolveConfig", () => {
 	it("defaults: session model, thinking off, both features on", () => {
-		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, title: true });
+		assert.deepEqual(resolveConfig({}, {}), { model: undefined, thinking: "off", activity: true, title: true, intervalMs: 2000, maxTokens: 300 });
 	});
 
 	it("reads settings.json key and lets env override it", () => {
-		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", title: false } };
+		const settings = { "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", title: false, intervalMs: 4000, maxTokens: 120 } };
 		assert.deepEqual(resolveConfig(settings, {}), {
 			model: "anthropic/claude-haiku-5-5",
 			thinking: "low",
 			activity: true,
 			title: false,
+			intervalMs: 4000,
+			maxTokens: 120,
 		});
-		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false" };
-		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, title: true });
+		const env = { PI_SUMMARIZE_MODEL: "openai/x", PI_SUMMARIZE_TITLE: "1", PI_SUMMARIZE_ACTIVITY: "false", PI_SUMMARIZE_INTERVAL_MS: "3000", PI_SUMMARIZE_MAX_TOKENS: "500" };
+		assert.deepEqual(resolveConfig(settings, env), { model: "openai/x", thinking: "low", activity: false, title: true, intervalMs: 3000, maxTokens: 500 });
+	});
+
+	it("uses the default for a wait or cap that isn't a usable whole number", () => {
+		for (const bad of ["0", "-5", "2.5", "soon", "", "99999999999", null, {}]) {
+			const cfg = resolveConfig({ "pi-summarize": { intervalMs: bad, maxTokens: bad } }, {});
+			assert.deepEqual([cfg.intervalMs, cfg.maxTokens], [2000, 300], JSON.stringify(bad));
+		}
 	});
 
 	it("ignores an invalid thinking level", () => {
@@ -117,16 +126,224 @@ describe("ActivityTracker", () => {
 		assert.deepEqual(shown, ["Reading files.js…"]);
 	});
 
-	it("drops a stale in-flight result when a newer call starts", async () => {
+	it("lets a running summary finish, then summarizes the latest activity once", async () => {
 		const d = deferred();
 		const { tracker, shown } = harness(d.complete);
 		tracker.toolStart("t1", "read", { path: "a.ts" });
-		tracker.toolStart("t2", "bash", { command: "npm test" });
-		assert.equal(d.calls[0].signal.aborted, true);
-		d.calls[0].resolve("Stale line");
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		tracker.toolStart("t3", "bash", { command: "npm test" });
+		assert.equal(d.calls.length, 1, "newer tools wait");
+		assert.equal(d.calls[0].signal.aborted, false);
+		d.calls[0].resolve("Tracing the config loader");
+		await flush();
+		assert.equal(d.calls.length, 2, "one more call covers everything that was held");
+		assert.match(d.calls[1].prompt, /b\.ts.*npm test/);
 		d.calls[1].resolve("Running the suite");
 		await flush();
-		assert.deepEqual(shown, ["Running the suite"]);
+		assert.deepEqual(shown, ["Tracing the config loader", "Running the suite"]);
+		assert.equal(d.calls.length, 2);
+	});
+
+	it("a model slower than the updates still gets its lines shown and recorded", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const prompts: string[] = [];
+		let aborted = 0;
+		const slow = (prompt: string, signal: AbortSignal) =>
+			new Promise<string>((resolve, reject) => {
+				prompts.push(prompt);
+				const answer = `Summarizing part number${prompts.length}`;
+				setTimeout(() => resolve(answer), 4000);
+				signal.addEventListener("abort", () => (aborted++, reject(new Error("aborted"))));
+			});
+		const { tracker, shown, records } = harness(slow);
+		tracker.turnStart(0);
+		for (let ms = 0; ms < 12_000; ms += 100) {
+			tracker.thinkingDelta("hmm ");
+			t.mock.timers.tick(100);
+			await flush();
+		}
+		assert.equal(aborted, 0);
+		// Starts at 0.8 s, 4.8 s and 8.8 s: back to back, never on top of each other.
+		assert.equal(prompts.length, 3);
+		assert.deepEqual(shown, ["Summarizing part number1", "Summarizing part number2"]);
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		tracker.toolEnd("t1");
+		const ending = tracker.turnEnd();
+		t.mock.timers.tick(1000);
+		await ending;
+		assert.deepEqual(records.map((r) => [r.text, r.source]), [["Summarizing part number3", "model"]]);
+		assert.equal(prompts.length, 3, "the step is over, so the held update is dropped");
+		tracker.stop();
+	});
+
+	it("a line that arrives after its step ended shows until the new step has its own, and is not recorded for it", async () => {
+		const d = deferred();
+		const { tracker, shown, records } = harness(d.complete, { stepWaitMs: 5 });
+		tracker.turnStart(0);
+		tracker.textDelta("Find the loader:");
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		await tracker.turnEnd();
+		tracker.turnStart(1);
+		tracker.textDelta("Now run the tests:");
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		d.calls[0].resolve("Finding the config loader");
+		await flush();
+		assert.equal(shown.at(-1), "Finding the config loader");
+		assert.match(d.calls[1].prompt, /lead-in for this step: Now run the tests/);
+		await tracker.turnEnd();
+		assert.deepEqual(records.map((r) => [r.text, r.source]), [["Reading a.ts…", "fallback"], ["Reading b.ts…", "fallback"]]);
+		d.calls[1].resolve("Checking that the suite passes");
+		await flush();
+		assert.equal(shown.at(-1), "Checking that the suite passes");
+		tracker.stop();
+	});
+
+	it("a late SAME or failure about an ended step changes nothing", async () => {
+		for (const settle of [(c: any) => c.resolve("SAME"), (c: any) => c.reject(new Error("boom"))]) {
+			const d = deferred();
+			const { tracker, shown, records, merged } = harness(d.complete, { stepWaitMs: 5 });
+			tracker.turnStart(0);
+			tracker.toolStart("t1", "read", { path: "a.ts" });
+			await tracker.turnEnd();
+			tracker.turnStart(1);
+			tracker.textDelta("Now the tests:");
+			tracker.toolStart("t2", "read", { path: "b.ts" });
+			settle(d.calls[0]);
+			await flush();
+			assert.deepEqual(shown, []);
+			d.calls[1].resolve("Checking that the suite passes");
+			await tracker.turnEnd();
+			assert.deepEqual(records.map((r) => r.text), ["Reading a.ts…", "Checking that the suite passes"]);
+			assert.deepEqual(merged, []);
+			tracker.stop();
+		}
+	});
+
+	it("a summary held into the step's end still sees that step's lead-in", async () => {
+		const d = deferred();
+		const { tracker, records } = harness(d.complete, { stepWaitMs: 200 });
+		tracker.turnStart(0);
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		tracker.textDelta("Compare both loaders:");
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		const ending = tracker.turnEnd();
+		d.calls[0].reject(new Error("boom"));
+		await flush();
+		assert.match(d.calls[1].prompt, /lead-in for this step: Compare both loaders/);
+		d.calls[1].resolve("Comparing the two loaders");
+		await ending;
+		assert.deepEqual(records.map((r) => [r.text, r.source]), [["Comparing the two loaders", "model"]]);
+	});
+
+	it("turnEnd doesn't wait when the step already has a line from its lead-in", async () => {
+		const d = deferred();
+		const { tracker, records } = harness(d.complete, { stepWaitMs: 60_000, firstDebounceMs: 1 });
+		tracker.turnStart(0);
+		tracker.textDelta("Check the loader:");
+		await new Promise((r) => setTimeout(r, 10));
+		d.calls[0].resolve("Checking the config loader");
+		await flush();
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		assert.equal(d.calls.length, 2);
+		await tracker.turnEnd();
+		assert.equal(records[0].text, "Checking the config loader");
+		tracker.stop();
+	});
+
+	it("a failed follow-up keeps the step's model line and its source", async () => {
+		const d = deferred();
+		const { tracker, records } = harness(d.complete);
+		tracker.turnStart(0);
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		d.calls[0].resolve("Comparing the two loaders");
+		await flush();
+		d.calls[1].reject(new Error("boom"));
+		await tracker.turnEnd();
+		assert.deepEqual(records.map((r) => [r.text, r.source]), [["Comparing the two loaders", "model"]]);
+	});
+
+	it("a new run never reuses the last run's line, though turn numbers restart", async () => {
+		const d = deferred();
+		const { tracker, records } = harness(d.complete, { stepWaitMs: 5 });
+		tracker.begin("first");
+		tracker.turnStart(0);
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		d.calls[0].resolve("Finding the config loader");
+		await tracker.turnEnd();
+		tracker.stop();
+		tracker.begin("second");
+		tracker.turnStart(0);
+		tracker.textDelta("Now this:");
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		await tracker.turnEnd();
+		assert.deepEqual(records.map((r) => r.text), ["Finding the config loader", "Reading b.ts…"]);
+		tracker.stop();
+	});
+
+	it("no call when nothing changed since the last one", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const d = deferred();
+		const { tracker } = harness(d.complete);
+		tracker.toolStart("t1", "bash", {});
+		d.calls[0].resolve("Running the suite");
+		await flush();
+		tracker.toolEnd("t1");
+		t.mock.timers.tick(10_000);
+		assert.equal(d.calls.length, 1);
+	});
+
+	it("a call that ignores its signal can't block later summaries", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const d = deferred(); // never settles by itself, not even on abort
+		const { tracker, shown } = harness(d.complete);
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		t.mock.timers.tick(10_000);
+		await flush();
+		assert.equal(d.calls.length, 2);
+		d.calls[1].resolve("Comparing the two loaders");
+		await flush();
+		assert.deepEqual(shown, ["Reading b.ts…", "Comparing the two loaders"]);
+	});
+
+	it("stop() also drops the held update, and a new run starts clean while the old call unwinds", async () => {
+		const d = deferred();
+		const { tracker, shown } = harness(d.complete);
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		tracker.stop();
+		assert.equal(d.calls[0].signal.aborted, true);
+		tracker.begin("next");
+		tracker.toolStart("t3", "read", { path: "c.ts" });
+		d.calls[0].resolve("Late line");
+		await flush();
+		assert.equal(d.calls.length, 2, "the held update was not run; only the new run's call");
+		d.calls[1].resolve("Finding the new loader");
+		await flush();
+		assert.deepEqual(shown, [undefined, "Working...", "Finding the new loader"]);
+		tracker.stop();
+	});
+
+	it("quick steps keep the full wait between streaming summaries; tool starts don't", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100_000 });
+		const d = deferred();
+		const { tracker } = harness(d.complete, { debounceMs: 3000 });
+		tracker.turnStart(0);
+		tracker.toolStart("t1", "read", { path: "a.ts" });
+		d.calls[0].resolve("Finding the config loader");
+		await tracker.turnEnd();
+		tracker.turnStart(1);
+		tracker.thinkingDelta("hmm");
+		t.mock.timers.tick(2999);
+		assert.equal(d.calls.length, 1);
+		t.mock.timers.tick(1);
+		assert.equal(d.calls.length, 2);
+		d.calls[1].resolve("Planning the next change");
+		await flush();
+		tracker.toolStart("t2", "read", { path: "b.ts" });
+		assert.equal(d.calls.length, 3);
+		tracker.stop();
 	});
 
 	it("debounces text deltas into one call", async (t) => {

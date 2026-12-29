@@ -8,10 +8,10 @@ import { join } from "node:path";
 const settingsDir = mkdtempSync(join(tmpdir(), "pi-summarize-"));
 writeFileSync(
 	join(settingsDir, "settings.json"),
-	JSON.stringify({ "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low" } }),
+	JSON.stringify({ "pi-summarize": { model: "anthropic/claude-haiku-5-5", thinking: "low", maxTokens: 450, intervalMs: 100 } }),
 );
 process.env.PI_CODING_AGENT_DIR = settingsDir;
-delete process.env.PI_SUMMARIZE_MODEL;
+for (const key of Object.keys(process.env)) if (key.startsWith("PI_SUMMARIZE_")) delete process.env[key];
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -19,7 +19,7 @@ describe("extension wiring", () => {
 	let handlers: Record<string, (event: any, ctx: any) => Promise<void>>;
 	let appended: { type: string; data: any }[];
 	let names: string[];
-	let streamCalls: { provider: string; id: string; reasoning?: string; cacheRetention?: string; prompt: string }[];
+	let streamCalls: { provider: string; id: string; reasoning?: string; cacheRetention?: string; maxTokens?: number; prompt: string }[];
 	let working: (string | undefined)[];
 	let hiddenThinkingLabels: (string | undefined)[];
 	let emitted: { channel: string; payload: any }[];
@@ -72,6 +72,7 @@ describe("extension wiring", () => {
 						id: model.id,
 						reasoning: opts.reasoning,
 						cacheRetention: opts.cacheRetention,
+						maxTokens: opts.maxTokens,
 						prompt,
 					});
 					const text = prompt.includes("2-4 word title") ? '"Fix Sync Adapter."' : "Checking the sync adapter…";
@@ -101,6 +102,7 @@ describe("extension wiring", () => {
 		assert.equal(streamCalls[0].id, "claude-haiku-5-5");
 		assert.equal(streamCalls[0].reasoning, "low");
 		assert.equal(streamCalls[0].cacheRetention, "none");
+		assert.equal(streamCalls[0].maxTokens, 450);
 		assert.deepEqual(working, ["Working...", "Checking the sync adapter…"], "starts with Working..., then keeps the summary across turn_end");
 		assert.deepEqual(
 			emitted.filter((e) => e.channel === "pi-summarize:working").map((e) => e.payload.text),
@@ -150,8 +152,23 @@ describe("extension wiring", () => {
 
 		assert.equal(working.at(-1), undefined, "default working line restored");
 		assert.deepEqual(names, ["Fix Sync Adapter"]);
+		assert.equal(streamCalls.at(-1)?.prompt.includes("2-4 word title"), true);
+		assert.equal(streamCalls.at(-1)?.maxTokens, 450, "titles share the configured cap");
 		const title = appended.find((e) => e.data.kind === "title");
 		assert.equal(title?.data.auto, true);
+	});
+
+	it("the configured wait paces streaming summaries", async () => {
+		reset("named");
+		await handlers.session_start({ reason: "startup" }, ctx);
+		await handlers.turn_start({ type: "turn_start", turnIndex: 0 }, ctx);
+		const delta = () => handlers.message_update({ assistantMessageEvent: { type: "text_delta", delta: "x " } }, ctx);
+		await delta();
+		await sleep(50);
+		assert.equal(streamCalls.length, 0);
+		await sleep(150); // well under the built-in 800 ms first delay
+		assert.equal(streamCalls.length, 1);
+		await handlers.agent_end({ type: "agent_end", messages: [] }, ctx);
 	});
 
 	it("never renames a session the user already named", async () => {

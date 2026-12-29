@@ -105,7 +105,8 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setHiddenThinkingLabel(cfg.activity ? "" : undefined);
 		tracker?.stop();
 		tracker = new ActivityTracker({
-			complete: (prompt, signal) => complete(live!, cfg, prompt, signal, 60),
+			complete: (prompt, signal) => complete(live!, cfg, prompt, signal, cfg.maxTokens),
+			debounceMs: cfg.intervalMs,
 			show: (text) => {
 				live?.ui.setWorkingMessage(text);
 				pi.events?.emit("pi-summarize:working", { text: text ?? null });
@@ -211,7 +212,7 @@ export default function (pi: ExtensionAPI) {
 				getName: () => pi.getSessionName(),
 				setName: (name) => pi.setSessionName(name),
 				record: (entry) => pi.appendEntry("pi-summarize", entry),
-				complete: (prompt) => complete(live!, cfg, prompt, AbortSignal.timeout(15_000), 30),
+				complete: (prompt) => complete(live!, cfg, prompt, AbortSignal.timeout(15_000), cfg.maxTokens),
 				firstUser: textOf(firstUser?.content),
 				firstAssistant: textOf(firstAssistant?.content),
 			});
